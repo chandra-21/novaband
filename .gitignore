@@ -1,0 +1,14 @@
+.DS_Store
+build/
+dist/
+node_modules/
+.temp_*/
+xcuserdata/
+*.xcuserstate
+
+# Kunci tanda tangan aplikasi band: jangan pernah dikirim ke GitHub.
+band/sign/
+*.pem
+*.p12
+*.mobileprovision
+.env*

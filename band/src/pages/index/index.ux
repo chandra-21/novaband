@@ -1,0 +1,288 @@
+<template>
+  <div class="page">
+    <div class="idle" if="{{ !active }}">
+      <text class="clock">{{ time }}</text>
+      <image class="logo" src="/common/icon.png"></image>
+      <text class="hint">{{ linked ? 'Mulai navigasi di iPhone' : 'Menunggu iPhone' }}</text>
+    </div>
+    <div class="nav" if="{{ active }}">
+      <div class="map">
+        <div class="world" style="{{ worldStyle }}">
+          <image class="tile" for="{{ tiles }}" tid="uri" src="{{ $item.uri }}" style="{{ $item.style }}"></image>
+        </div>
+        <image class="marker" src="{{ marker }}"></image>
+      </div>
+      <div class="head">
+        <image class="arrow" src="{{ arrow }}"></image>
+        <text class="distance">{{ distance }}</text>
+        <text class="street">{{ street }}</text>
+      </div>
+      <div class="foot">
+        <text class="rest">{{ rest }}</text>
+        <text class="time">{{ time }}</text>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+// Peta mini Novaband. iPhone mengirim petak PNG 128 px dan posisi; band menyimpan petak lalu menggesernya sendiri.
+// Pola sambungan interconnect, penyimpanan petak, dan batas ukurannya mengikuti BlueBand Map
+// (Copyright 2026 LordierClaw, Apache-2.0) dan TurnBitMotoBand (Apache-2.0).
+import interconnect from '@system.interconnect'
+import file from '@system.file'
+import brightness from '@system.brightness'
+import vibrator from '@system.vibrator'
+
+var CELL = 128, COLS = 5, ROWS = 8, MIDX = 106, MIDY = 155, MAX = 24
+var ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+var MANEUVERS = ['straight', 'slightLeft', 'left', 'slightRight', 'right', 'uTurn', 'roundabout', 'arrive']
+
+function decode(text) {
+  var pad = text.slice(-2) === '==' ? 2 : text.slice(-1) === '=' ? 1 : 0
+  var out = new Uint8Array(text.length * 3 / 4 - pad), acc = 0, bits = 0, n = 0
+  for (var i = 0; i < text.length && n < out.length; i++) {
+    var v = ALPHABET.indexOf(text.charAt(i))
+    if (v < 0) return null
+    acc = (acc << 6) | v
+    bits += 6
+    if (bits >= 8) { bits -= 8; out[n++] = (acc >>> bits) & 255; acc = acc & ((1 << bits) - 1) }
+  }
+  return n === out.length ? out : null
+}
+
+function clock() {
+  var d = new Date(), h = d.getHours(), m = d.getMinutes()
+  return (h < 10 ? '0' : '') + h + '.' + (m < 10 ? '0' : '') + m
+}
+
+export default {
+  private: {
+    active: false, linked: false, time: '', worldStyle: 'left:0px;top:0px;', tiles: [],
+    marker: '/common/marker-0.png', arrow: '/common/straight.png', distance: '', street: '', rest: ''
+  },
+
+  onInit() {
+    this.link = null
+    this.store = {}      // petak: kunci -> { uri, c, r }
+    this.incoming = null // petak yang sedang diterima
+    this.serial = 0
+    this.session = Date.now()
+    this.origin = null   // petak kiri atas dari bidang peta
+    this.here = null     // posisi yang sedang tampil, dalam piksel dunia
+    this.goal = null
+    this.shown = false
+    this.lit = false
+    this.time = clock()
+  },
+
+  onReady() {
+    var page = this
+    this.sweep()
+    try {
+      var link = interconnect.instance()
+      this.link = link
+      link.onmessage = function (e) { page.receive(e && e.data !== undefined ? e.data : e) }
+      link.onopen = function () { page.linked = true }
+      link.onclose = function () { page.linked = false; page.finish() }
+      link.onerror = function () { page.linked = false }
+      this.probe()
+    } catch (e) {}
+  },
+
+  onShow() {
+    var page = this
+    this.shown = true
+    this.time = clock()
+    clearInterval(this.clockTimer)
+    this.clockTimer = setInterval(function () { page.time = clock(); page.probe() }, 3000)
+    this.light()
+  },
+  onHide() {
+    this.shown = false
+    clearInterval(this.clockTimer)
+    this.light()
+  },
+  onDestroy() {
+    this.shown = false
+    clearInterval(this.clockTimer)
+    clearInterval(this.moveTimer)
+    this.light()
+    if (this.link) this.link.onmessage = this.link.onopen = this.link.onclose = this.link.onerror = null
+    this.link = null
+  },
+
+  probe() {
+    var page = this
+    if (!this.link || this.linked) return
+    try { this.link.getReadyState({ success: function (r) { if (r.status === 1) page.linked = true }, fail: function () {} }) } catch (e) {}
+  },
+
+  reply(data) {
+    try { if (this.link) this.link.send({ data: data, success: function () {}, fail: function () {} }) } catch (e) {}
+  },
+
+  receive(m) {
+    if (typeof m === 'string') { try { m = JSON.parse(m) } catch (e) { return } }
+    if (!m || typeof m !== 'object') return
+    this.linked = true
+    if (m.t === 'v') this.view(m)
+    else if (m.t === 'c') this.chunk(m)
+    else if (m.t === 'x') this.drop(m.k || [])
+    else if (m.t === 'r') { this.clear(); this.active = true; this.light(); this.reply({ r: m.e }) }
+    else if (m.t === 'e') this.finish()
+  },
+
+  // Petak datang dalam potongan base64; setiap empat potongan dijawab supaya iPhone tidak mengirim terlalu cepat.
+  chunk(m) {
+    var page = this, now = this.incoming
+    if (m.i === 0) now = this.incoming = { k: m.k, n: m.n, next: 0, parts: [], size: 0 }
+    if (!now || now.k !== m.k || now.next !== m.i) return
+    var bytes = decode(m.d)
+    if (!bytes) { this.incoming = null; return }
+    now.parts.push(bytes)
+    now.size += bytes.length
+    now.next++
+    if (now.next < now.n) {
+      if (now.next % 4 === 0) this.reply({ k: m.k, i: now.next })
+      return
+    }
+    this.incoming = null
+    if (now.size > 9000) return
+    var all = new Uint8Array(now.size), at = 0
+    now.parts.forEach(function (p) { all.set(p, at); at += p.length })
+    var uri = 'internal://files/tile-' + this.session + '-' + (this.serial++) + '.png', session = this.serialClear
+    try {
+      file.writeArrayBuffer({
+        uri: uri, buffer: all, position: 0,
+        success: function () {
+          if (page.serialClear !== session) { page.remove(uri); return }
+          var old = page.store[m.k], at = m.k.split(':')
+          page.store[m.k] = { uri: uri, c: Number(at[0]), r: Number(at[1]) }
+          if (Object.keys(page.store).length > MAX) page.trim()
+          page.paint()
+          if (old) page.remove(old.uri)
+          page.reply({ k: m.k, ok: 1 })
+        },
+        fail: function () { page.reply({ k: m.k, ok: 0 }) }
+      })
+    } catch (e) { this.reply({ k: m.k, ok: 0 }) }
+  },
+
+  drop(keys) {
+    var page = this, gone = []
+    keys.forEach(function (k) { if (page.store[k]) { gone.push(page.store[k].uri); delete page.store[k] } })
+    if (!gone.length) return
+    this.paint()
+    gone.forEach(function (u) { page.remove(u) })
+  },
+  // Pengaman memori: buang petak terjauh bila iPhone lupa.
+  trim() {
+    var h = this.here || this.goal, page = this
+    if (!h) return
+    var far = Object.keys(this.store).sort(function (a, b) {
+      function d(k) { var s = page.store[k]; return Math.abs((s.c + 0.5) * CELL - h.x) + Math.abs((s.r + 0.5) * CELL - h.y) }
+      return d(b) - d(a)
+    }).slice(0, Object.keys(this.store).length - MAX)
+    this.drop(far)
+  },
+  // Berkas dihapus sedikit belakangan, setelah gambarnya lepas dari layar.
+  remove(uri) { setTimeout(function () { try { file.delete({ uri: uri, success: function () {}, fail: function () {} }) } catch (e) {} }, 800) },
+  clear() {
+    var page = this
+    this.serialClear = (this.serialClear || 0) + 1
+    clearInterval(this.moveTimer)
+    this.moveTimer = null
+    this.incoming = null
+    Object.keys(this.store).forEach(function (k) { page.remove(page.store[k].uri) })
+    this.store = {}
+    this.tiles = []
+    this.origin = this.here = this.goal = null
+  },
+  // Sisa petak dari pemakaian sebelumnya.
+  sweep() {
+    var mine = 'tile-' + this.session, page = this
+    try {
+      file.list({ uri: 'internal://files/', success: function (r) {
+        (r && r.fileList || []).forEach(function (f) {
+          var u = f && f.uri || ''
+          if (u.indexOf('tile-') >= 0 && u.indexOf(mine) < 0) page.remove(u.indexOf('internal://') === 0 ? u : 'internal://files/' + u)
+        })
+      }, fail: function () {} })
+    } catch (e) {}
+  },
+
+  view(m) {
+    if (!this.active) { this.active = true; this.light() }
+    this.marker = '/common/marker-' + (m.h % 16) + '.png'
+    this.arrow = '/common/' + (MANEUVERS[m.m] || 'straight') + '.png'
+    this.distance = m.d || ''
+    this.street = m.s || ''
+    this.rest = m.e || ''
+    if (m.b) { try { vibrator.vibrate({ mode: m.b > 1 ? 'long' : 'short' }) } catch (e) {} }
+    this.reply({ v: 1 }) // tanda bahwa petanya masih tampil
+    this.goal = { x: m.x, y: m.y }
+    if (!this.here || Math.abs(m.x - this.here.x) > 400 || Math.abs(m.y - this.here.y) > 400) {
+      this.here = { x: m.x, y: m.y }
+      this.place()
+    } else this.glide()
+  },
+  // GPS datang tiap detik; di antaranya peta digeser halus.
+  glide() {
+    var page = this, from = { x: this.here.x, y: this.here.y }, to = this.goal, step = 0
+    clearInterval(this.moveTimer)
+    this.moveTimer = setInterval(function () {
+      step++
+      page.here = { x: from.x + (to.x - from.x) * step / 8, y: from.y + (to.y - from.y) * step / 8 }
+      page.place()
+      if (step >= 8) { clearInterval(page.moveTimer); page.moveTimer = null }
+    }, 120)
+  },
+  place() {
+    var c = Math.floor((this.here.x - MIDX) / CELL), r = Math.floor((this.here.y - MIDY) / CELL), o = this.origin
+    // Bidang peta dipindah hanya bila layar hampir keluar darinya.
+    if (!o || c < o.c || c + 3 > o.c + COLS || r < o.r || r + 4 > o.r + ROWS) {
+      this.origin = { c: c - 1, r: r - 2 }
+      this.paint()
+    }
+    var style = 'left:' + Math.round(this.origin.c * CELL - this.here.x + MIDX) + 'px;top:' + Math.round(this.origin.r * CELL - this.here.y + MIDY) + 'px;'
+    if (style !== this.worldStyle) this.worldStyle = style
+  },
+  paint() {
+    var o = this.origin, page = this
+    if (!o) return
+    this.tiles = Object.keys(this.store).map(function (k) { return page.store[k] }).filter(function (s) {
+      return s.c >= o.c && s.c < o.c + COLS && s.r >= o.r && s.r < o.r + ROWS
+    }).map(function (s) { return { uri: s.uri, style: 'left:' + (s.c - o.c) * CELL + 'px;top:' + (s.r - o.r) * CELL + 'px;' } })
+  },
+
+  finish() { this.clear(); this.active = false; this.light() },
+  light() {
+    var on = this.shown && this.active
+    if (on === this.lit) return
+    this.lit = on
+    try { brightness.setKeepScreenOn({ keepScreenOn: on, success: function () {}, fail: function () {} }) } catch (e) {}
+  }
+}
+</script>
+
+<style>
+.page { width: 212px; height: 520px; background-color: #000000; overflow: hidden; }
+.idle { width: 212px; height: 520px; flex-direction: column; align-items: center; justify-content: center; }
+.clock { font-size: 56px; font-weight: bold; color: #ffffff; }
+.logo { width: 84px; height: 84px; margin-top: 34px; margin-bottom: 30px; }
+.hint { width: 170px; text-align: center; font-size: 22px; color: #a9b4c2; }
+.nav { position: absolute; left: 0px; top: 0px; width: 212px; height: 520px; overflow: hidden; }
+/* Bidang yang lebih besar dari layar wajib dipotong; di Band 10 kalau tidak, seluruh halaman ikut bergulir. */
+.map { position: absolute; left: 0px; top: 140px; width: 212px; height: 310px; overflow: hidden; background-color: #1c1e22; }
+.world { position: absolute; width: 640px; height: 1024px; }
+.tile { position: absolute; width: 128px; height: 128px; }
+.marker { position: absolute; left: 82px; top: 131px; width: 48px; height: 48px; }
+.head { position: absolute; left: 0px; top: 0px; width: 212px; height: 140px; background-color: #000000; }
+.arrow { position: absolute; left: 34px; top: 34px; width: 58px; height: 58px; }
+.distance { position: absolute; left: 98px; top: 40px; width: 92px; height: 46px; font-size: 32px; font-weight: bold; color: #ffffff; lines: 1; }
+.street { position: absolute; left: 14px; top: 102px; width: 184px; height: 30px; text-align: center; font-size: 21px; color: #78beff; lines: 1; text-overflow: ellipsis; }
+.foot { position: absolute; left: 0px; top: 450px; width: 212px; height: 70px; flex-direction: column; align-items: center; background-color: #000000; }
+.rest { margin-top: 5px; font-size: 20px; font-weight: bold; color: #30d158; lines: 1; }
+.time { font-size: 19px; color: #a9b4c2; }
+</style>
